@@ -361,6 +361,27 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             size=bs, variant_label=variant_label, attention_variant=attention_variant
         )
 
+    def _padded_replay_bs(self, forward_batch):
+        if self.require_mlp_tp_gather:
+            max_num_tokens = max(forward_batch.global_num_tokens_cpu)
+            max_batch_size = (
+                max_num_tokens // self.captured_req_width
+                if self.model_runner.spec_algorithm.is_eagle()
+                or self.model_runner.spec_algorithm.is_standalone()
+                else max_num_tokens
+            )
+            return self._pad_to_bucket(int(max_batch_size), self.capture_bs)
+        return self._pad_to_bucket(forward_batch.batch_size, self.capture_bs)
+
+    def replay_shape_key(self, forward_batch: ForwardBatch, bs: Optional[int] = None):
+        if bs is None:
+            bs = self._padded_replay_bs(forward_batch)
+        return self._make_graph_key(
+            bs,
+            variant_label=self._sampling_variant(forward_batch),
+            attention_variant=self._resolve_attention_variant(forward_batch, bs),
+        )
+
     def _sampling_variant(self, forward_batch: ForwardBatch) -> Optional[str]:
         # Under rejection sampling an all-greedy batch replays the graph that
         # skips the draft proposal distribution (see draft_forward).
@@ -420,6 +441,25 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
     # -----------------------------------------------------------------
     # Capture (per-shape)
     # -----------------------------------------------------------------
+    def _run_capture_tail_hooks(self, out, forward_batch, num_tokens: int) -> None:
+        """The model runner's capture tail hooks, after the draft forwards of a captured
+        batch size. The draft steps ran under the per-step attention backends, which
+        share the draft's KV pool (checked here when a hook exists); a hook that reads
+        the running backend sees the first."""
+        hooks = self.model_runner.capture_tail_hooks
+        if not hooks:
+            return
+        backends = self.draft_attn_backend.attn_backends
+        pool = getattr(backends[0], "token_to_kv_pool", None)
+        if any(getattr(b, "token_to_kv_pool", None) is not pool for b in backends):
+            raise RuntimeError(
+                "the draft's per-step attention backends do not share one KV pool; "
+                "the capture tail hooks check the running backend's"
+            )
+        with forward_context(ForwardContext(attn_backend=backends[0])):
+            for capture_hook in hooks:
+                capture_hook(self, out, forward_batch, num_tokens)
+
     def capture_one_shape(
         self,
         size: int,
@@ -562,6 +602,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             forward_batch.spec_info.hidden_states = hidden_states_backup
             forward_batch.spec_info.dsa_topk_indices = dsa_topk_indices_backup
             forward_batch.positions.sub_(self.eagle_worker.speculative_num_steps - 1)
+            self._run_capture_tail_hooks(ret, forward_batch, num_tokens)
             return ret
 
         def run_once():
@@ -615,7 +656,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                         attention_variant=attention_variant,
                     ),
                     run_once,
-                    capture_inputs=None,
+                    capture_inputs=(
+                        forward_batch
+                        if getattr(self.backend, "uses_capture_batch", False)
+                        else None
+                    ),
                     post_warmup_hook=post_warmup_hook,
                 )
 
@@ -635,19 +680,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
 
         raw_bs = forward_batch.batch_size
         raw_num_token = raw_bs * self.captured_req_width
-
-        # Pad to nearest captured shape
-        if self.require_mlp_tp_gather:
-            max_num_tokens = max(forward_batch.global_num_tokens_cpu)
-            max_batch_size = (
-                max_num_tokens // self.captured_req_width
-                if self.model_runner.spec_algorithm.is_eagle()
-                or self.model_runner.spec_algorithm.is_standalone()
-                else max_num_tokens
-            )
-            bs = self._pad_to_bucket(int(max_batch_size), self.capture_bs)
-        else:
-            bs = self._pad_to_bucket(raw_bs, self.capture_bs)
+        bs = self._padded_replay_bs(forward_batch)
 
         if bs != raw_bs:
             buffers.seq_lens.fill_(self.seq_len_fill_value)
@@ -817,12 +850,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.raw_bs = raw_bs
         self.bs = bs
 
-        # Replay via backend
-        shape_key = self._make_graph_key(
-            bs,
-            variant_label=self._sampling_variant(forward_batch),
-            attention_variant=self._resolve_attention_variant(forward_batch, bs),
-        )
+        shape_key = self.replay_shape_key(forward_batch, bs)
         with device_timer_ctx(self.model_runner.device_timer, "eagle_draft"):
             out = self._replay_graph(shape_key, forward_batch)
         if self.buffers.dsa_seed_topk is not None:
